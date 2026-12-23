@@ -1,0 +1,291 @@
+Argo CD on Amazon EKS
+Hands-on lab manual | GitOps deployment and self-healing
+Clean copy-paste edition (plain text)
+
+Objective
+Deploy Guestbook from a public GitHub repository into Amazon EKS using Argo CD. Demonstrate automatic
+synchronization, configuration drift detection, self-healing, deployment recreation and manual
+synchronization.
+
+Lab configuration
+Management EC2: Amazon Linux 2023, x86_64; recommended t3.medium, 30 GB
+AWS region / EKS cluster: us-east-1 / my-eks-cluster-12
+Worker node: 1 x t3.medium
+Namespaces: argocd (Argo CD); default (Guestbook)
+Git source: https://github.com/argoproj/argocd-example-apps.git
+Git path / revision: guestbook / HEAD
+Application / file: guestbook-ui / my-first-app.yaml
+Browser ports: 8081 (Argo CD), 8082 (Guestbook)
+
+Terminal arrangement
+Start with Terminal 1 only. Open Terminal 2 at Step 10 and Terminal 3 at Step 15. All three Git Bash windows
+connect to the same management EC2 instance.
+Terminal 1: Management (AWS CLI, eksctl, kubectl). Terminal 2: Argo CD tunnel (8081). Terminal 3: Guestbook
+tunnel (8082).
+NOTE: Replace demo.pem and 34.228.157.74 with your own key filename and management EC2 public IP in
+every SSH command. If changing the cluster name, region or application name, update all related commands
+and YAML consistently. Execute one command at a time and wait for checkpoints.
+Commands are on single lines except for the YAML heredoc in Step 13.
+For Step 13, copy the entire block from cat through EOF inclusive.
+Do not paste the whole document into the shell.
+
+Phase 1 | Prepare management EC2
+Step 1. Launch EC2
+AWS Console  >  EC2  >  Launch instance. Select us-east-1, Amazon Linux 2023 x86_64, t3.medium and 30 GB
+storage (recommended). Select or create a key pair and save the PEM in Downloads. Enable public IPv4; allow
+SSH TCP 22 from My IP only. Attach an approved lab IAM role if available.
+NOTE: Use an approved AWS sandbox with EKS, EC2, VPC, CloudFormation and IAM permissions and sufficient
+quotas. Do not open ports 8081 or 8082 publicly.
+
+Step 2. Connect - Terminal 1, Windows Git Bash
+
+cd ~/Downloads
+ssh -i "demo.pem" ec2-user@34.228.157.74
+
+Step 3. Prepare tools - Terminal 1 (EC2)
+
+sudo dnf install -y curl unzip git
+aws --version
+
+NOTE: AWS CLI v2 was already installed on the lab AMI. Only if missing, install it using the following block.
+curl -fL "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o awscliv2.zip
+unzip awscliv2.zip
+sudo ./aws/install
+aws --version
+
+Step 4. Configure AWS access - Terminal 1
+Prefer the attached IAM role. If your approved lab requires access keys, run aws configure interactively;
+temporary credentials also require a session token. Never record credentials in screenshots.
+
+Only if access keys are required, run:
+aws configure
+
+For temporary credentials, configure the associated session token securely.
+Then verify the caller identity and set the region:
+aws sts get-caller-identity
+aws configure set region us-east-1
+
+Step 5. Install eksctl - Terminal 1
+
+curl -fL https://github.com/eksctl-io/eksctl/releases/latest/download/eksctl_Linux_amd64.tar.gz -o eksctl.tar.gz
+tar -xzf eksctl.tar.gz
+sudo install -m 0755 eksctl /usr/local/bin/eksctl
+eksctl version
+
+Phase 2 | Create EKS cluster
+Step 6. Provision the cluster - Terminal 1
+
+eksctl get cluster --region us-east-1
+eksctl create cluster --name my-eks-cluster-12 --region us-east-1 --node-type t3.medium --nodes 1
+
+NOTE: Wait for successful cluster creation (typically 15-30 minutes). Do not create a duplicate cluster if the
+intended dedicated cluster already exists.
+
+Phase 3 | Connect Kubernetes and install Argo CD
+Step 7. Install matching kubectl - Terminal 1
+
+K8S_MINOR=$(aws eks describe-cluster --name my-eks-cluster-12 --region us-east-1 --query cluster.version --output text)
+KUBECTL_VERSION=$(curl -fsSL "https://dl.k8s.io/release/stable-${K8S_MINOR}.txt")
+curl -fLO "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
+curl -fLO "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl.sha256"
+echo "$(cat kubectl.sha256) kubectl" | sha256sum --check
+
+NOTE: Proceed only when checksum reports kubectl: OK.
+sudo install -m 0755 kubectl /usr/local/bin/kubectl
+aws eks update-kubeconfig --region us-east-1 --name my-eks-cluster-12
+kubectl get nodes
+kubectl get pods -A
+
+Checkpoint: worker node Ready; system pods operating.
+
+Step 8. Install Argo CD - Terminal 1
+
+kubectl create namespace argocd
+kubectl apply --server-side --force-conflicts -n argocd -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
+kubectl get crd | grep argoproj.io
+kubectl get pods -n argocd -w
+
+NOTE: Wait for Argo CD components to be Ready and Running; press Ctrl+C to stop watching. The stable branch can change; the original lab recorded seven pods and v3.6.7. Use the installation command only on the dedicated lab cluster; --force-conflicts can overwrite existing field ownership.
+
+Phase 4 | Access Argo CD and deploy Guestbook
+Step 9. Retrieve login password - Terminal 1
+
+kubectl get secret argocd-initial-admin-secret -n argocd -o jsonpath="{.data.password}" | base64 -d
+echo
+
+Username: admin. Keep the password private.
+
+Step 10. Open a new Terminal 2 - Windows Git Bash
+
+cd ~/Downloads
+ssh -i "demo.pem" -L 8081:localhost:8081 ec2-user@34.228.157.74
+
+After connecting to EC2 in Terminal 2, execute:
+kubectl port-forward svc/argocd-server -n argocd 8081:443
+
+Open https://localhost:8081 and log in. A self-signed certificate warning may appear on this isolated lab
+connection. Keep Terminal 2 running.
+
+Step 11. Return to Terminal 1 - Verify components
+
+kubectl get pods -n argocd
+kubectl get svc -n argocd
+kubectl get applications -n argocd
+
+Step 12. Git repository
+Repository: https://github.com/argoproj/argocd-example-apps.git
+Folder: guestbook | Revision: HEAD | Project: default
+Argo CD fetches the public Kubernetes manifests directly. No Git clone, GitHub credentials, custom repository,
+Jenkins or image build is required. The prebuilt image used in the lab was gcr.io/google-samples/gb-frontend:v5.
+NOTE: Run SSH commands only in Windows Git Bash. Run kubectl commands after connecting to EC2. Do not
+copy the PEM to EC2.
+
+Phase 5 | Create and verify the application
+Step 13. Create Application YAML - Terminal 1
+
+cat > my-first-app.yaml <<'EOF'
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: guestbook-ui
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/argoproj/argocd-example-apps.git
+    path: guestbook
+    targetRevision: HEAD
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: default
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+EOF
+kubectl apply -f my-first-app.yaml
+
+Step 14. Verify deployment - Terminal 1
+
+kubectl get applications -n argocd -w
+
+Wait until the application is Synced and Healthy, then press Ctrl+C.
+
+kubectl get deployments,pods,services -n default
+kubectl rollout status deployment/guestbook-ui -n default --timeout=180s
+
+Open guestbook-ui in the Argo CD dashboard.
+
+Phase 6 | Access Guestbook and test self-healing
+Step 15. Open a new Terminal 3 - Windows Git Bash
+
+cd ~/Downloads
+ssh -i "demo.pem" -L 8082:localhost:8082 ec2-user@34.228.157.74
+
+After connecting to EC2 in Terminal 3, execute:
+kubectl port-forward svc/guestbook-ui -n default 8082:80
+
+Open http://localhost:8082. Keep Terminal 3 running.
+
+Step 16. Return to Terminal 1 - Test replica self-healing
+Confirm the desired replica count is one in the Git manifest or Argo CD desired-state view. Then run:
+kubectl get deployment guestbook-ui -n default
+kubectl scale deployment guestbook-ui -n default --replicas=3
+kubectl get deployment guestbook-ui -n default -w
+
+Expected: Argo CD restores one replica automatically. The intermediate three-replica state may disappear
+before it is displayed. Press Ctrl+C after verification.
+
+Step 17. Test deployment recreation - Terminal 1
+
+kubectl delete deployment guestbook-ui -n default
+kubectl get deployments -n default -w
+
+Expected: Argo CD recreates the deployment. Wait for 1/1 Ready, then press Ctrl+C.
+NOTE: Deleting the deployment can stop Terminal 3 port forwarding. Restart its kubectl port-forward
+command after the replacement pod is ready; reconnect the SSH tunnel if it has closed.
+
+Phase 7 | Manual synchronization and final checks
+Step 18. Disable automatic synchronization - Terminal 1
+
+kubectl patch application guestbook-ui -n argocd --type=merge -p '{"spec":{"syncPolicy":{"automated":null}}}'
+kubectl scale deployment guestbook-ui -n default --replicas=3
+kubectl get deployment guestbook-ui -n default
+kubectl rollout status deployment/guestbook-ui -n default --timeout=180s
+kubectl get pods -n default
+kubectl get applications -n argocd -w
+
+Wait until the application is OutOfSync and Healthy, with three replicas. Press Ctrl+C and capture evidence.
+
+Step 19. Trigger manual synchronization - Terminal 1
+
+kubectl patch application guestbook-ui -n argocd --type=merge -p '{"operation":{"sync":{}}}'
+kubectl get applications -n argocd -w
+
+Wait for Synced and Healthy; press Ctrl+C. Verify:
+kubectl rollout status deployment/guestbook-ui -n default --timeout=180s
+kubectl get deployment guestbook-ui -n default
+kubectl get pods -n default
+kubectl get application guestbook-ui -n argocd -o jsonpath='{.status.operationState.phase}'
+echo
+
+Expected: 1/1 Ready, one Running pod, Succeeded. Alternatively, in the dashboard click SYNC and then
+SYNCHRONIZE instead of the patch command.
+
+Step 20. Restore automatic synchronization - Terminal 1
+
+kubectl apply -f my-first-app.yaml
+kubectl get application guestbook-ui -n argocd -o jsonpath='{.spec.syncPolicy}'
+echo
+kubectl get applications -n argocd
+
+Expected policy:
+{"automated":{"prune":true,"selfHeal":true}}
+
+Step 21. Final verification - Terminal 1
+
+kubectl get nodes
+kubectl get pods -n argocd
+kubectl get deployments,pods,services -n default
+kubectl get applications -n argocd
+kubectl get deployment argocd-server -n argocd -o jsonpath='{.spec.template.spec.containers[0].image}'
+echo
+
+Phase 8 | Completion and cleanup
+Recorded results from the original practical (not a new execution)
+-   EKS cluster Active; one Ready worker node (Kubernetes 1.37).
+-   Argo CD v3.6.7; seven pods Running.
+-   Guestbook deployment 1/1 Ready; application Healthy and Synced.
+-   Replica self-healing and deleted deployment recreation successful.
+-   Manual drift: three replicas and OutOfSync; manual sync restored one replica.
+-   Automatic sync, pruning and self-healing restored; both browser endpoints accessible.
+
+Key learning
+Git is the source of truth. Auto-sync applies desired Git configuration; self-healing corrects live-state drift;
+pruning removes managed resources removed from Git. Kubernetes replaces missing pods, while Argo CD can
+recreate a deleted Deployment. This lab did not independently test pruning or a new Git commit.
+
+Step 22. Save evidence and close sessions
+Save evidence without passwords or keys. Stop port forwarding with Ctrl+C in Terminals 2 and 3, then exit
+those SSH sessions. Keep Terminal 1 open for cleanup. Closing sessions does not delete AWS resources.
+
+Step 23. Delete resources only after approval - Terminal 1
+NOTE: Cleanup is destructive. Confirm the cluster and management instance are dedicated to this lab and no
+longer needed. Cleanup was not performed during the recorded practical.
+eksctl delete cluster --name my-eks-cluster-12 --region us-east-1 --wait
+eksctl get cluster --region us-east-1
+
+In AWS Console, verify cluster and node group removal. Check residual CloudFormation stacks, EBS volumes,
+load balancers, NAT gateways and public IPs. Terminate the dedicated management EC2 separately after
+verification. Running resources may incur charges.
+
+References
+ArgoCD_EKS_Hands_On_Lab_Guide.pdf (supplied lab guide).
+https://argo-cd.readthedocs.io/en/stable/getting_started/
+https://argo-cd.readthedocs.io/en/stable/user-guide/auto_sync/
+https://github.com/argoproj/argocd-example-apps
+https://argo-cd.readthedocs.io/en/stable/user-guide/sync-kubectl/
+https://docs.aws.amazon.com/eks/latest/userguide/install-kubectl.html
+https://docs.aws.amazon.com/eks/latest/eksctl/creating-and-managing-clusters.html
+
+Validation: Command syntax and YAML reviewed; no live AWS resources were created or modified.
